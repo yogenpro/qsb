@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "service": "qsb",
+  "service_aliases": [
+    "qsb-capture",
+    "qsb-dashboard"
+  ],
+  "autonomy_mode": "pr-only",
+  "max_files": 4,
+  "max_file_bytes": 131072,
+  "max_proposal_bytes": 262144,
+  "allowed_paths": [
+    "qsb_capture/collector.py",
+    "qsb_capture/dashboard.py",
+    "tests/test_*.py"
+  ],
+  "forbidden_paths": [
+    "qsb_capture/storage.py",
+    "qsb_capture/object_store.py",
+    "qsb_capture/runtime.py",
+    "qsb_capture/dashboard_sync.py",
+    "qsb_capture/schema.sql",
+    "tests/container_smoke.py",
+    "tests/test_release.py",
+    "tests/test_storage.py",
+    "scripts/**",
+    "deploy/**",
+    "config/**",
+    ".github/**",
+    "Dockerfile*",
+    "pyproject.toml"
+  ],
+  "require_new_test_patterns": [
+    "tests/test_*.py"
+  ],
+  "non_code_error_patterns": [
+    {
+      "name": "storage_cap_or_lock",
+      "pattern": "(?i)(storage_paused|min_free_bytes|No space left on device|another collector owns this archive)",
+      "reason": "Host spool capacity, disk floor, or exclusive archive lock requires human operator inspection."
+    },
+    {
+      "name": "archive_or_auth_error",
+      "pattern": "(?i)(archive unavailable|AccessDenied|InvalidAccessKeyId|SignatureDoesNotMatch|HTTP 401|HTTP 403|HTTP 429|Too Many Requests)",
+      "reason": "Object storage credentials, permissions, or upstream rate-limit/auth issue."
+    },
+    {
+      "name": "upstream_or_network_outage",
+      "pattern": "(?i)(HTTP 50[0234]|timed out|TimeoutError|Name or service not known|Temporary failure in name resolution|ConnectionResetError|URLError)",
+      "reason": "Transient upstream Cboe or network outage."
+    }
+  ],
+  "verify_workflow": "image.yml",
+  "verify_required_jobs": [
+    "test"
+  ],
+  "deploy_adapter": "host-pull",
+  "cooldown_hours": 12,
+  "max_attempts_per_fingerprint": 1,
+  "prefer_distinct_reviewer_provider": true,
+  "repair_chain": [
+    "agy_remote",
+    "deepseek:deepseek-reasoner"
+  ],
+  "review_chain": [
+    "deepseek:deepseek-reasoner",
+    "agy_remote"
+  ]
+}

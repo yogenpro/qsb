@@ -6,6 +6,19 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      recovery_head_sha:
+        description: Optional recovery verification head SHA
+        required: false
+        type: string
+      recovery_incident_id:
+        description: Optional self-heal incident ID
+        required: false
+        type: string
+      recovery_workflow_run_id:
+        description: Optional triggering self-heal run ID
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -47,6 +60,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,6 +88,11 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           provenance: mode=max
           sbom: true
+      - uses: sigstore/cosign-installer@3454372f43399081ed03b604cb2d021dabca52bb # v3.8.2
+      - name: Sign published image digest with keyless Cosign OIDC
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: cosign sign --yes "ghcr.io/yogenpro/qsb@${IMAGE_DIGEST}"
       - name: Record immutable deployment reference
         env:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
