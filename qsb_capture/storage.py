@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import tarfile
 import threading
 import time
@@ -111,17 +112,35 @@ def verify_bundle(bundle, source):
             raise ValueError('unexpected bundle member')
 
 
+def _stat_bytes(st):
+    return max(st.st_size, st.st_blocks * 512)
+
+
 def disk_usage(root):
     """Charge allocated blocks or logical length, whichever is larger, including directories."""
-    total = 0
-    for base, dirs, files in os.walk(root, followlinks=False):
-        for path in [Path(base)] + [Path(base)/n for n in files]:
-            if path.is_symlink():
-                raise ValueError('symlinks are not allowed in the data directory')
-            st = path.stat()
-            total += max(st.st_size, st.st_blocks * 512)
-        if any((Path(base)/n).is_symlink() for n in dirs):
-            raise ValueError('symlink directories are not allowed')
+    root_path = os.fspath(root)
+    try:
+        root_st = os.lstat(root_path)
+    except FileNotFoundError:
+        return 0
+    if stat.S_ISLNK(root_st.st_mode):
+        raise ValueError('symlinks are not allowed in the data directory')
+    total = _stat_bytes(root_st)
+    if not stat.S_ISDIR(root_st.st_mode):
+        return total
+    stack = [root_path]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                if entry.is_symlink():
+                    if entry.is_dir(follow_symlinks=True):
+                        raise ValueError('symlink directories are not allowed')
+                    raise ValueError('symlinks are not allowed in the data directory')
+                st = entry.stat(follow_symlinks=False)
+                total += _stat_bytes(st)
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
     return total
 
 

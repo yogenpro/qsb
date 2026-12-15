@@ -1,6 +1,7 @@
 """Incremental B2-to-dashboard export and verified R2 publication, independent of collection."""
 from __future__ import annotations
 import argparse
+import concurrent.futures
 import datetime as dt
 import hashlib
 import http.client
@@ -9,9 +10,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import stat
 import tempfile
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -23,10 +26,30 @@ from .storage import Config,MiB,StorageFull,canonical,disk_usage
 
 OBJECT = re.compile(r'objects/[a-f0-9]{64}\.json\.gz\Z')
 ARCHIVE = re.compile(r'(\d{4})/(\d{2})/(\d{2})/[^/]+-([a-f0-9]{64})\.tar\.gz\Z')
+TEMP_DIR = re.compile(r'^(?:inputs-|qsb-export-)[A-Za-z0-9_-]+\Z')
 NS={'s':'http://s3.amazonaws.com/doc/2006-03-01/'}
+RETRYABLE_STATUSES = frozenset({408, 409, 429, 500, 502, 503, 504})
+DEFAULT_R2_WORKERS = 6
+DEFAULT_R2_RETRIES = 4
 
 
-def list_objects(client, prefix):
+def cleanup_stale_temps(root):
+    """Remove abandoned exporter temp directories while holding the exclusive lock."""
+    root = Path(root)
+    if not root.exists():
+        return 0
+    removed = 0
+    for entry in root.iterdir():
+        if not TEMP_DIR.fullmatch(entry.name):
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        shutil.rmtree(entry)
+        removed += 1
+    return removed
+
+
+def list_objects(client, prefix, retries=3):
     """S3 ListObjectsV2, exact configured bucket/prefix; paginated and size bounded."""
     continuation=None
     while True:
@@ -34,14 +57,28 @@ def list_objects(client, prefix):
         if continuation:query['continuation-token']=continuation
         base=client.config.s3_endpoint.rstrip('/')+'/'+urllib.parse.quote(client.config.s3_bucket,safe='')
         url=base+'?'+urllib.parse.urlencode(query,quote_via=urllib.parse.quote)
-        headers=signing_headers('GET',url,client.config.s3_region,client.access_id,client.secret)
-        conn,r=client._request('GET',url,headers)
-        try:
-            if r.status!=200:raise ObjectStoreError('object listing failed HTTP '+str(r.status))
-            raw=r.read(4*MiB+1)
+        root=None
+        for attempt in range(max(1,int(retries))):
+            headers=signing_headers('GET',url,client.config.s3_region,client.access_id,client.secret)
+            try:
+                conn,r=client._request('GET',url,headers)
+                try:
+                    status=r.status
+                    raw=r.read(4*MiB+1)
+                finally:conn.close()
+            except (OSError,http.client.HTTPException):
+                if attempt+1>=max(1,int(retries)):raise
+                time.sleep(min(8.0,0.5*(2**attempt)))
+                continue
+            if status!=200:
+                err=ObjectStoreError('object listing failed HTTP '+str(status))
+                if status in RETRYABLE_STATUSES and attempt+1<max(1,int(retries)):
+                    time.sleep(min(8.0,0.5*(2**attempt)))
+                    continue
+                raise err
             if len(raw)>4*MiB:raise ObjectStoreError('object listing exceeds limit')
             root=ET.fromstring(raw)
-        finally:conn.close()
+            break
         for entry in root.findall('s:Contents',NS):
             key=entry.findtext('s:Key',namespaces=NS)
             if not key or not key.startswith(prefix):raise ObjectStoreError('listing outside requested prefix')
@@ -54,7 +91,8 @@ def list_objects(client, prefix):
 
 
 class R2:
-    def __init__(self, endpoint, bucket, credentials_file):
+    def __init__(self, endpoint, bucket, credentials_file, *, retries=DEFAULT_R2_RETRIES,
+                 retry_backoff=0.5, timeout=30, connection_factory=None):
         p=urllib.parse.urlsplit(endpoint)
         if p.scheme!='https' or not re.fullmatch(r'[a-f0-9]{32}\.r2\.cloudflarestorage\.com',p.netloc) or p.path not in ('','/') or p.query or p.fragment:
             raise ValueError('expected exact Cloudflare R2 HTTPS endpoint')
@@ -69,23 +107,91 @@ class R2:
             raise ValueError('invalid R2 credential document')
         self.access_id=credentials['access_key_id'];self.secret=credentials['secret_access_key']
         self.config=Config(s3_endpoint=endpoint,s3_bucket=bucket,s3_region='auto')
+        self._host=p.hostname;self._port=p.port;self._timeout=timeout
+        self._retries=max(0,int(retries));self._retry_backoff=float(retry_backoff)
+        self._connection_factory=connection_factory or (lambda h,pt,t: http.client.HTTPSConnection(h,pt,timeout=t))
+        self._local=threading.local()
+        self._conns_lock=threading.Lock()
+        self._conns=[]
     _request=S3._request
+
+    def _get_conn(self):
+        conn=getattr(self._local,'conn',None)
+        if conn is None:
+            conn=self._connection_factory(self._host,self._port,self._timeout)
+            self._local.conn=conn
+            with self._conns_lock:
+                self._conns.append(conn)
+        return conn
+
+    def _drop_conn(self):
+        conn=getattr(self._local,'conn',None)
+        self._local.conn=None
+        if conn is not None:
+            try:conn.close()
+            except Exception:pass
+            with self._conns_lock:
+                try:self._conns.remove(conn)
+                except ValueError:pass
+
+    def close(self):
+        with self._conns_lock:
+            conns=list(self._conns)
+            self._conns.clear()
+        self._local.conn=None
+        for conn in conns:
+            try:conn.close()
+            except Exception:pass
+
+    def __enter__(self):return self
+    def __exit__(self,*exc):self.close()
 
     def request(self,method,key,body=None):
         if key!='manifest.json' and not OBJECT.fullmatch(key):raise ValueError('key outside dashboard namespace')
-        url=self.config.s3_endpoint.rstrip('/')+'/'+self.config.s3_bucket+'/'+key
+        path='/'+self.config.s3_bucket+'/'+key
+        url=self.config.s3_endpoint.rstrip('/')+path
         sha=hashlib.sha256(body).hexdigest() if body is not None else EMPTY
         extra={'content-length':str(len(body)),'content-type':'application/json'} if body is not None else {}
         if body is not None:
             extra['cache-control']='public, max-age=60' if key=='manifest.json' else 'public, max-age=31536000, immutable'
             if key.endswith('.gz'):extra['content-encoding']='gzip'
-        conn,r=self._request(method,url,signing_headers(method,url,'auto',self.access_id,self.secret,sha,extra),body)
-        try:
-            raw=r.read(MAX_DOCUMENT+1)
-            if len(raw)>MAX_DOCUMENT:raise ObjectStoreError('R2 response exceeds document ceiling')
-            if r.status not in (200,204,404):raise ObjectStoreError('R2 '+method+' failed HTTP '+str(r.status))
-            return r.status,raw
-        finally:conn.close()
+        attempt=0
+        stale_retried=False
+        while True:
+            headers=signing_headers(method,url,'auto',self.access_id,self.secret,sha,extra)
+            reused=getattr(self._local,'conn',None) is not None
+            conn=self._get_conn()
+            try:
+                conn.request(method,path,body=body,headers=headers)
+                r=conn.getresponse()
+                raw=r.read(MAX_DOCUMENT+1)
+                status=r.status
+                will_close=r.will_close
+            except (OSError,http.client.HTTPException):
+                self._drop_conn()
+                if reused and not stale_retried:
+                    stale_retried=True
+                    continue
+                if attempt>=self._retries:
+                    raise
+                if self._retry_backoff>0:
+                    time.sleep(min(8.0,self._retry_backoff*(2**attempt)))
+                attempt+=1
+                continue
+            if len(raw)>MAX_DOCUMENT:
+                self._drop_conn()
+                raise ObjectStoreError('R2 response exceeds document ceiling')
+            if will_close:
+                self._drop_conn()
+            if status in (200,204,404):
+                return status,raw
+            self._drop_conn()
+            err=ObjectStoreError('R2 '+method+' failed HTTP '+str(status))
+            if status not in RETRYABLE_STATUSES or attempt>=self._retries:
+                raise err
+            if self._retry_backoff>0:
+                time.sleep(min(8.0,self._retry_backoff*(2**attempt)))
+            attempt+=1
 
     def put_verified(self,key,raw):
         status,_=self.request('PUT',key,raw)
@@ -95,7 +201,23 @@ class R2:
             raise ObjectStoreError('R2 read-back verification failed')
 
 
-def publish(root,remote,cap,now):
+def _run_bounded(fn, items, workers):
+    if workers<=1 or len(items)<=1:
+        for item in items:
+            fn(item)
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures=[pool.submit(fn,item) for item in items]
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+
+
+def publish(root,remote,cap,now,workers=DEFAULT_R2_WORKERS):
     manifest=load_json(root/'manifest.json')
     needed=reachable(root,manifest)
     existing={item['key']:item for item in list_objects(remote,'')}
@@ -104,21 +226,29 @@ def publish(root,remote,cap,now):
     # Count orphan objects and the old manifest too. Never assume cache eviction
     # or garbage collection creates room before publishing a complete replacement.
     used=sum(item['size'] for item in existing.values())
-    additions=sum((root/key).stat().st_size for key in needed if key not in existing)+(root/'manifest.json').stat().st_size
+    missing=[]
+    additions=(root/'manifest.json').stat().st_size
+    for key in sorted(needed):
+        size=(root/key).stat().st_size
+        if key not in existing:
+            missing.append(key)
+            additions+=size
     if used+additions>cap:raise StorageFull('R2 publication cap reached; existing dashboard retained')
     for key in sorted(needed):
-        if key not in existing:
-            remote.put_verified(key,(root/key).read_bytes())
-        elif existing[key]['size']!=(root/key).stat().st_size:
+        if key in existing and existing[key]['size']!=(root/key).stat().st_size:
             raise ObjectStoreError('immutable R2 object size mismatch')
+    workers=max(1,min(16,int(workers)))
+    _run_bounded(lambda key: remote.put_verified(key,(root/key).read_bytes()),missing,workers)
     remote.put_verified('manifest.json',(root/'manifest.json').read_bytes())
     # Keep unreachable objects for a full day so cached manifests/open tabs can
     # finish. Only derived objects in the dedicated bucket are eligible.
-    removed=0
-    for key,item in existing.items():
-        if key not in needed and OBJECT.fullmatch(key) and (now-dt.datetime.fromisoformat(item['modified'].replace('Z','+00:00'))).total_seconds()>86400:
-            remote.request('DELETE',key);removed+=1
-    return {'objects':len(needed),'remote_bytes_before':used,'removed':removed}
+    deletable=sorted(
+        key for key,item in existing.items()
+        if key not in needed and OBJECT.fullmatch(key)
+        and (now-dt.datetime.fromisoformat(item['modified'].replace('Z','+00:00'))).total_seconds()>86400
+    )
+    _run_bounded(lambda key: remote.request('DELETE',key),deletable,workers)
+    return {'objects':len(needed),'remote_bytes_before':used,'uploaded':len(missing),'removed':len(deletable)}
 
 
 def sync(config,root,now=None,export_only=False):
@@ -185,8 +315,9 @@ def sync(config,root,now=None,export_only=False):
     if export_only:
         receipt={'objects':len(reachable(output,load_json(output/'manifest.json')))}
     else:
-        remote=R2(config['r2_endpoint'],config['r2_bucket'],config['r2_credentials_file'])
-        receipt=publish(output,remote,int(config.get('remote_bytes',8_000_000_000)),now)
+        with R2(config['r2_endpoint'],config['r2_bucket'],config['r2_credentials_file']) as remote:
+            receipt=publish(output,remote,int(config.get('remote_bytes',8_000_000_000)),now,
+              workers=int(config.get('r2_workers',DEFAULT_R2_WORKERS)))
     state.update(updated_at=now.isoformat())
     raw=canonical(state).encode()
     if len(raw)>MiB:raise StorageFull('dashboard checkpoint control ceiling reached')
@@ -200,7 +331,11 @@ def main():
     parser.add_argument('--export-only',action='store_true',help='materialize locally without R2 access')
     args=parser.parse_args()
     from .collector import exclusive
+    def _handle_term(signum, _frame):
+        raise SystemExit(128+signum)
+    signal.signal(signal.SIGTERM,_handle_term)
     with exclusive(args.output):
+        cleanup_stale_temps(args.output)
         result=sync(json.loads(args.config.read_text()),args.output,export_only=args.export_only)
         print(json.dumps(result))
 

@@ -3,9 +3,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from qsb_capture.dashboard import export_day,load_json,reachable
-from qsb_capture.storage import SegmentArchive,MiB,StorageFull,file_hash
+from qsb_capture import dashboard
+from qsb_capture.dashboard import Output,export_day,load_json,reachable
+from qsb_capture.storage import SegmentArchive,MiB,StorageFull,disk_usage,file_hash
 from test_storage import REF,BOOK,meta,cfg
 
 class DashboardTests(unittest.TestCase):
@@ -57,5 +59,23 @@ class DashboardTests(unittest.TestCase):
  def test_reject_active_source_and_naive_time(self):
   with self.assertRaises(ValueError):export_day([self.root/'active.open.sqlite3'],self.out,'2026-10-29',min_free_bytes=0)
   with self.assertRaises(ValueError):export_day(self.paths,self.out,'2026-10-29',as_of=dt.datetime(2026,10,30),min_free_bytes=0)
+ def test_output_tracks_usage_incrementally_without_per_object_walks(self):
+  with patch('qsb_capture.dashboard.disk_usage',wraps=disk_usage) as spy:
+   out=Output(self.out,8*MiB,min_free=0)
+   names=[out.object({'schema_version':1,'i':i,'payload':'x'*1024}) for i in range(40)]
+   self.assertEqual(spy.call_count,1)
+   self.assertEqual(out._used,disk_usage(self.out))
+   index=out.object({'schema_version':1,'instruments':[{'details':names}]})
+   out.commit({'schema_version':1,'days':[{'path':index}]})
+   self.assertEqual(spy.call_count,2)
+   self.assertEqual(out._used,disk_usage(self.out))
+ def test_output_incremental_cap_blocks_overflow(self):
+  out=Output(self.out,32768,min_free=0,compressed=False)
+  with self.assertRaises(StorageFull):
+   for i in range(50):
+    out.object({'i':i,'payload':'y'*2048})
+ def test_detail_part_ceiling_still_enforced(self):
+  with patch.object(dashboard,'MAX_DOCUMENT',256):
+   with self.assertRaises(ValueError):self.export()
 
 if __name__=='__main__':unittest.main()

@@ -143,6 +143,22 @@ class StorageTests(unittest.TestCase):
   with tarfile.open(p,'w:gz') as t:
    info=tarfile.TarInfo('../outside');info.size=1;t.addfile(info,io.BytesIO(b'x'))
   with self.assertRaises(ValueError):restore_bundle(p,self.root/'out.sqlite3',self.c.segment_bytes)
+ def test_disk_usage_counts_files_and_rejects_symlinks(self):
+  with tempfile.TemporaryDirectory() as temp:
+   root=Path(temp)/'tree'
+   self.assertEqual(disk_usage(root),0)
+   (root/'sub').mkdir(parents=True)
+   (root/'sub'/'a.bin').write_bytes(b'x'*4096)
+   self.assertGreaterEqual(disk_usage(root),4096)
+   link=root/'sub'/'bad-link';link.symlink_to(root/'sub'/'a.bin')
+   with self.assertRaises(ValueError):disk_usage(root)
+   link.unlink()
+   dangling=root/'dangling';dangling.symlink_to(root/'missing')
+   with self.assertRaises(ValueError):disk_usage(root)
+   dangling.unlink()
+   other=Path(temp)/'outside';other.mkdir()
+   dirlink=root/'dirlink';dirlink.symlink_to(other)
+   with self.assertRaises(ValueError):disk_usage(root)
 
 class S3Tests(unittest.TestCase):
  def test_streamed_put_and_get_hash_retry_and_corruption(self):

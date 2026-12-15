@@ -11,6 +11,7 @@ import gzip
 import hashlib
 from functools import lru_cache
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -33,20 +34,40 @@ def load_json(path):
     return json.loads(raw)
 
 
+def _path_bytes(path):
+    st = os.lstat(path)
+    return max(st.st_size, st.st_blocks * 512)
+
+
 class Output:
     def __init__(self, root, cap, min_free=256*MiB, compressed=True):
         self.root, self.cap, self.min_free, self.compressed = Path(root), cap, min_free, compressed
         self.root.mkdir(parents=True, exist_ok=True)
+        self._refresh_usage()
         self.admit(0)
 
+    def _refresh_usage(self):
+        self._used = disk_usage(self.root)
+        self._dir_bytes = {self.root: _path_bytes(self.root)}
+        objects_dir = self.root / 'objects'
+        if objects_dir.exists() and not objects_dir.is_symlink():
+            self._dir_bytes[objects_dir] = _path_bytes(objects_dir)
+
+    def _track_dir(self, directory):
+        current = _path_bytes(directory)
+        previous = self._dir_bytes.get(directory, 0)
+        self._used += current - previous
+        self._dir_bytes[directory] = current
+
     def admit(self, extra):
-        if disk_usage(self.root) + extra > self.cap:
-            raise StorageFull('dashboard output cap reached; raw collection is unaffected')
+        if self._used + extra > self.cap:
+            self._refresh_usage()
+            if self._used + extra > self.cap:
+                raise StorageFull('dashboard output cap reached; raw collection is unaffected')
         if shutil.disk_usage(self.root).free - extra < self.min_free:
             raise StorageFull('dashboard filesystem free-space floor reached')
 
-    def object(self, value):
-        raw = canonical(value).encode()
+    def _write_raw(self, raw):
         if len(raw) > MAX_DOCUMENT:
             raise ValueError('split dashboard document before publishing')
         encoded = gzip.compress(raw, mtime=0) if self.compressed else raw
@@ -54,11 +75,23 @@ class Output:
         path = self.root/name
         if not path.exists():
             self.admit(2*len(encoded)+16384)
+            created_dir = not path.parent.exists()
             path.parent.mkdir(exist_ok=True)
             temporary = path.with_suffix(path.suffix+'.partial')
-            temporary.write_bytes(encoded)
-            temporary.replace(path)
+            try:
+                temporary.write_bytes(encoded)
+                temporary.replace(path)
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
+            self._used += _path_bytes(path)
+            self._track_dir(path.parent)
+            if created_dir:
+                self._track_dir(self.root)
         return name
+
+    def object(self, value):
+        return self._write_raw(canonical(value).encode())
 
     def commit(self, manifest):
         raw = canonical(manifest).encode()
@@ -66,13 +99,18 @@ class Output:
             raise ValueError('manifest needs pagination')
         self.admit(2*len(raw)+16384)
         temporary = self.root/'manifest.json.partial'
-        temporary.write_bytes(raw)
-        temporary.replace(self.root/'manifest.json')
+        try:
+            temporary.write_bytes(raw)
+            temporary.replace(self.root/'manifest.json')
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
         # Only unreachable derived objects are removed, after the new root exists.
         live = reachable(self.root, manifest)
         for path in (self.root/'objects').glob('*'):
             if path.name.endswith('.partial') or 'objects/'+path.name not in live:
                 path.unlink()
+        self._refresh_usage()
 
 
 def reachable(root, manifest):
@@ -182,9 +220,19 @@ def summary_and_parts(db, ident, output, details):
     hours, parts, samples = {}, [], []
     states, trades = {}, {}
     first = last = prior_depth = prior_trades = None
+    approx_bytes = 0
     @lru_cache(maxsize=128)
     def state(key):
-        return json.loads(db.execute('SELECT data FROM states WHERE id=?',(key,)).fetchone()[0])
+        raw_state = db.execute('SELECT data FROM states WHERE id=?',(key,)).fetchone()[0]
+        return json.loads(raw_state), len(raw_state.encode())
+    def flush_part():
+        nonlocal samples, states, trades, approx_bytes
+        candidate = {'schema_version':SCHEMA,'instrument_id':ident,'observations':samples,'states':states,'trade_windows':trades}
+        encoded_raw = canonical(candidate).encode()
+        if len(encoded_raw) > MAX_DOCUMENT:
+            raise ValueError('instrument detail part exceeds decoded ceiling')
+        parts.append(output._write_raw(encoded_raw))
+        samples = []; states = {}; trades = {}; approx_bytes = 0
     for raw, in db.execute('SELECT data FROM samples WHERE instrument=? ORDER BY at,id',(ident,)):
         sample = json.loads(raw)
         first = first or sample['at']; last = sample['at']
@@ -197,7 +245,7 @@ def summary_and_parts(db, ident, output, details):
         bucket['attempts'] += 1; bucket['valid'] += good; bucket['nonempty'] += sample['status']=='nonempty'
         if good:
             depth_id,trade_id = sample.pop('depth'),sample.pop('trades')
-            depth,window = state(depth_id),state(trade_id)
+            (depth, depth_len), (window, trade_len) = state(depth_id), state(trade_id)
             stats['depth_changes'] += prior_depth is not None and prior_depth != depth_id
             stats['trade_window_changes'] += prior_trades is not None and prior_trades != trade_id
             prior_depth, prior_trades = depth_id, trade_id
@@ -210,20 +258,27 @@ def summary_and_parts(db, ident, output, details):
                         old = bucket[key]
                         bucket[key] = value if old is None else str(fn(Decimal(old),Decimal(value)))
             if details:
-                states[depth_id] = depth; trades[trade_id] = window
+                if depth_id not in states:
+                    states[depth_id] = depth
+                    approx_bytes += depth_len + len(depth_id) + 8
+                if trade_id not in trades:
+                    trades[trade_id] = window
+                    approx_bytes += trade_len + len(trade_id) + 8
         else:
             # A failure breaks change comparisons across a gap.
             prior_depth = prior_trades = None
             sample.pop('depth');sample.pop('trades')
         if details:
             samples.append(sample)
-            candidate = {'schema_version':SCHEMA,'instrument_id':ident,'observations':samples,'states':states,'trade_windows':trades}
-            if len(canonical(candidate).encode()) > MAX_DOCUMENT:
-                raise ValueError('instrument detail part exceeds decoded ceiling')
+            approx_bytes += len(raw.encode()) + 64
+            if approx_bytes > MAX_DOCUMENT:
+                candidate = {'schema_version':SCHEMA,'instrument_id':ident,'observations':samples,'states':states,'trade_windows':trades}
+                if len(canonical(candidate).encode()) > MAX_DOCUMENT:
+                    raise ValueError('instrument detail part exceeds decoded ceiling')
             if len(samples) >= PART_SIZE:
-                parts.append(output.object(candidate)); samples=[];states={};trades={}
+                flush_part()
     if samples:
-        parts.append(output.object({'schema_version':SCHEMA,'instrument_id':ident,'observations':samples,'states':states,'trade_windows':trades}))
+        flush_part()
     return {**info,**stats,'first':first,'last':last,'hourly':list(hours.values()),'details':parts}
 
 
