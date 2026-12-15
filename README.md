@@ -69,10 +69,14 @@ The workflow uses the repository's ephemeral `GITHUB_TOKEN`; it needs no persona
 access token, storage key or production access. Published images include source
 revision labels, provenance and an SBOM.
 
-For a release, update `pyproject.toml`, push the version commit to main and create
-the matching `vX.Y.Z` tag. Tags are validated against the project version and main
-ancestry. Infrastructure can independently select and pin the resulting public
-image digest; publishing never deploys to a host.
+For a release, update `pyproject.toml`, push the version commit to `main` and push
+the matching `vX.Y.Z` tag. Tags are validated against the project version and `main`
+ancestry. After tests, GHCR publication and keyless Cosign signing succeed on a
+`vX.Y.Z` tag push, a separate `release` job (scoped to `contents: write` only)
+automatically creates the matching GitHub Release with generated notes and the
+immutable image digest (leaving any pre-existing release untouched and never
+demoting a newer `Latest` release). Infrastructure can independently select and
+pin the resulting public image digest; publishing never deploys to a host.
 
 ## Data semantics
 
