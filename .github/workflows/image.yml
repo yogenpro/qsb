@@ -2,7 +2,7 @@ name: Test and publish image
 on:
   push:
     branches: [main]
-    paths: ['qsb_capture/**', 'tests/**', 'Dockerfile', '.dockerignore', 'config/example.json', 'scripts/image-tags.py', 'deploy/image-base.json', 'pyproject.toml', '.github/workflows/image.yml']
+    paths: ['qsb_capture/**', 'tests/**', 'Dockerfile', '.dockerignore', 'config/example.json', 'scripts/image-tags.py', 'scripts/create-release.py', 'deploy/image-base.json', 'pyproject.toml', '.github/workflows/image.yml']
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -61,6 +61,8 @@ jobs:
       contents: read
       packages: write
       id-token: write
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,3 +100,19 @@ jobs:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           printf '### Published image\n\n`ghcr.io/yogenpro/qsb@%s`\n' "$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+  release:
+    needs: publish
+    if: github.repository == 'yogenpro/qsb' && startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create GitHub Release for verified tag image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: python3 scripts/create-release.py
